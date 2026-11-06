@@ -24,24 +24,29 @@ import (
 	"github.com/bitbearx/opencanon/internal/store"
 )
 
-// findPDFInfo 按参数、PATH 和 Homebrew 路径查找解析程序。
-func findPDFInfo(preferred string) string {
+// findProgram 按参数、PATH 和 Homebrew 路径查找可执行程序。
+func findProgram(name, preferred string) string {
 	candidates := []string{}
 	if preferred != "" && filepath.IsAbs(preferred) {
 		candidates = append(candidates, preferred)
 	}
-	if p, err := exec.LookPath("pdfinfo"); err == nil {
+	if p, err := exec.LookPath(name); err == nil {
 		if abs, err := filepath.Abs(p); err == nil {
 			candidates = append(candidates, abs)
 		}
 	}
-	candidates = append(candidates, "/opt/homebrew/bin/pdfinfo")
+	candidates = append(candidates, filepath.Join("/opt/homebrew/bin", name))
 	for _, p := range candidates {
 		if f, err := os.Stat(p); err == nil && !f.IsDir() && f.Mode()&0111 != 0 {
 			return p
 		}
 	}
 	return ""
+}
+
+// findPDFInfo 按参数、PATH 和 Homebrew 路径查找 PDF 解析程序。
+func findPDFInfo(preferred string) string {
+	return findProgram("pdfinfo", preferred)
 }
 
 // logURLs 输出可能可供局域网访问的服务地址。
@@ -77,9 +82,13 @@ func main() {
 	pdftoppm := flag.String("pdftoppm", "pdftoppm", "Poppler 页面渲染程序路径")
 	probe := flag.Bool("probe", false, "直接查询设备身份和状态后退出，不发送打印数据")
 	pdfinfo := flag.String("pdfinfo", "", "pdfinfo 绝对路径")
+	pdfunite := flag.String("pdfunite", "", "pdfunite 绝对路径（仅 macOS 合并多张照片需要）")
 	flag.Parse()
 	if *pdfinfo != "" && !filepath.IsAbs(*pdfinfo) {
 		log.Print("pdfinfo 参数必须为绝对路径，将尝试其他位置")
+	}
+	if *pdfunite != "" && !filepath.IsAbs(*pdfunite) {
+		log.Print("pdfunite 参数必须为绝对路径，将尝试其他位置")
 	}
 	runner := printer.CommandRunner{}
 	discoveryService, err := discovery.New(*data, *printerAddress)
@@ -105,7 +114,7 @@ func main() {
 		log.Print(reason)
 	}
 	device := printer.NewService(context.Background(), discoveryService.Endpoint, render.Renderer{Helper: *helper, PDFToPPM: *pdftoppm})
-	processor := document.New(runner, findPDFInfo(*pdfinfo))
+	processor := document.New(runner, findPDFInfo(*pdfinfo), findProgram("pdfunite", *pdfunite))
 	if processor.PDFInfo == "" {
 		log.Print("pdfinfo 不可用，请安装后重启服务")
 	}

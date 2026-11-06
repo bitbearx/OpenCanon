@@ -19,7 +19,14 @@ import (
 	"github.com/bitbearx/opencanon/internal/store"
 )
 
-const MaxFile = 20 << 20
+const (
+	// MaxFile 限制单个上传文件的大小。
+	MaxFile = 20 << 20
+	// MaxFiles 限制一次上传并合并的照片数量。
+	MaxFiles = 10
+	// MaxTotal 限制一次上传的合计大小。
+	MaxTotal = 100 << 20
+)
 
 // ParseError 是可以安全返回给客户端的文档解析错误。
 type ParseError string
@@ -50,14 +57,15 @@ func (r inputReader) Read(p []byte) (int, error) {
 
 // Processor 限制同时运行的图像转换并验证 PDF。
 type Processor struct {
-	Runner  printer.Runner
-	PDFInfo string
-	slots   chan struct{}
+	Runner   printer.Runner
+	PDFInfo  string
+	PDFUnite string
+	slots    chan struct{}
 }
 
-// New 创建文档处理器。
-func New(r printer.Runner, pdfinfo string) *Processor {
-	return &Processor{Runner: r, PDFInfo: pdfinfo, slots: make(chan struct{}, 2)}
+// New 创建文档处理器；pdfunite 仅用于在 macOS 上合并多张照片。
+func New(r printer.Runner, pdfinfo, pdfunite string) *Processor {
+	return &Processor{Runner: r, PDFInfo: pdfinfo, PDFUnite: pdfunite, slots: make(chan struct{}, 2)}
 }
 
 var pagesPattern = regexp.MustCompile(`(?m)^Pages:\s*([0-9]+)\s*$`)
@@ -221,10 +229,14 @@ func animatedWebP(f *os.File) bool {
 	}
 }
 
-// Process 将受限输入写入私有目录并验证其内容。
-func (p *Processor) Process(ctx context.Context, d *store.Document, src io.Reader) error {
-	original := filepath.Join(d.Dir, "source")
-	f, err := os.OpenFile(original, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+// staged 返回第 index 个暂存上传文件的路径。
+func staged(d *store.Document, index int) string {
+	return filepath.Join(d.Dir, fmt.Sprintf("source-%02d", index))
+}
+
+// Stage 将单个上传文件写入文档私有目录；每个文件都受 MaxFile 限制。
+func (p *Processor) Stage(d *store.Document, index int, src io.Reader) error {
+	f, err := os.OpenFile(staged(d, index), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
@@ -239,16 +251,50 @@ func (p *Processor) Process(ctx context.Context, d *store.Document, src io.Reade
 	if n > MaxFile {
 		return ErrTooLarge
 	}
-	kind, err := detect(original)
-	if err != nil {
+	return nil
+}
+
+// Finish 校验已暂存的文件并生成打印产物；多文件只接受图片并按顺序合并。
+func (p *Processor) Finish(ctx context.Context, d *store.Document, count int) error {
+	if count < 1 {
+		return ParseError("请上传至少一个文件。")
+	}
+	if count > MaxFiles {
+		return ParseError(fmt.Sprintf("一次最多上传 %d 个文件。", MaxFiles))
+	}
+	kinds := make([]string, count)
+	var total int64
+	for i := range count {
+		info, err := os.Stat(staged(d, i))
+		if err != nil {
+			return err
+		}
+		total += info.Size()
+		if kinds[i], err = detect(staged(d, i)); err != nil {
+			return err
+		}
+	}
+	if total > MaxTotal {
+		return ErrTotalTooLarge
+	}
+	if count == 1 && kinds[0] == "pdf" {
+		d.Kind = "pdf"
+		d.Path = staged(d, 0)
+		pages, err := p.PDFPages(ctx, d.Path)
+		d.PageCount = pages
 		return err
 	}
-	d.Kind = kind
-	if kind == "pdf" {
-		d.Path = original
-		d.PageCount, err = p.PDFPages(ctx, original)
-		return err
+	for _, kind := range kinds {
+		if kind != "image" {
+			return ParseError("一次上传多个文件时只支持照片；PDF 请单独上传。")
+		}
 	}
+	d.Kind = "image"
+	return p.finishImages(ctx, d, count)
+}
+
+// finishImages 将每张照片转换为 PDF 页面并合并为一份文档。
+func (p *Processor) finishImages(ctx context.Context, d *store.Document, count int) error {
 	select {
 	case p.slots <- struct{}{}:
 		defer func() { <-p.slots }()
@@ -256,18 +302,46 @@ func (p *Processor) Process(ctx context.Context, d *store.Document, src io.Reade
 		return ctx.Err()
 	}
 	pdf := filepath.Join(d.Dir, "print.pdf")
-	preview := filepath.Join(d.Dir, "preview.jpg")
+	previews := make([]string, count)
 	switch runtime.GOOS {
 	case "darwin":
-		if _, err = p.Runner.Run(ctx, 30*time.Second, "/usr/bin/sips", "-s", "format", "pdf", original, "--out", pdf); err != nil {
-			return ParseError("图片无法转换为 PDF。")
+		pdfs := make([]string, count)
+		for i := range count {
+			original := staged(d, i)
+			pdfs[i] = filepath.Join(d.Dir, fmt.Sprintf("page-%02d.pdf", i))
+			if _, err := p.Runner.Run(ctx, 30*time.Second, "/usr/bin/sips", "-s", "format", "pdf", original, "--out", pdfs[i]); err != nil {
+				return ParseError("图片无法转换为 PDF。")
+			}
+			previews[i] = filepath.Join(d.Dir, fmt.Sprintf("preview-%02d.jpg", i))
+			if _, err := p.Runner.Run(ctx, 30*time.Second, "/usr/bin/sips", "-s", "format", "jpeg", original, "--out", previews[i]); err != nil {
+				return ParseError("图片预览生成失败。")
+			}
+		}
+		if count == 1 {
+			// 单张照片直接使用 sips 输出，避免额外的合并依赖。
+			if err := os.Rename(pdfs[0], pdf); err != nil {
+				return err
+			}
+			break
+		}
+		if p.PDFUnite == "" {
+			return ParseError("合并多张照片需要 pdfunite，请安装 Poppler 后重启服务。")
+		}
+		args := append(append([]string{}, pdfs...), pdf)
+		if _, err := p.Runner.Run(ctx, 60*time.Second, p.PDFUnite, args...); err != nil {
+			return ParseError("多张照片合并失败。")
 		}
 	case "linux":
-		// Debian bookworm 使用 ImageMagick 生成预览，再用 img2pdf 封装为单页 PDF。
-		if _, err = p.Runner.Run(ctx, 30*time.Second, "/usr/bin/convert", original+"[0]", "-auto-orient", "-background", "white", "-alpha", "remove", "-alpha", "off", preview); err != nil {
-			return ParseError("图片预览生成失败。")
+		for i := range count {
+			original := staged(d, i) + "[0]"
+			previews[i] = filepath.Join(d.Dir, fmt.Sprintf("preview-%02d.jpg", i))
+			if _, err := p.Runner.Run(ctx, 30*time.Second, "/usr/bin/convert", original, "-auto-orient", "-background", "white", "-alpha", "remove", "-alpha", "off", previews[i]); err != nil {
+				return ParseError("图片预览生成失败。")
+			}
 		}
-		if _, err = p.Runner.Run(ctx, 30*time.Second, "/usr/bin/img2pdf", "--output", pdf, preview); err != nil {
+		// img2pdf 按参数顺序输出页面，因此照片顺序与上传顺序一致。
+		args := append([]string{"--output", pdf}, previews...)
+		if _, err := p.Runner.Run(ctx, 60*time.Second, "/usr/bin/img2pdf", args...); err != nil {
 			return ParseError("图片无法转换为 PDF。")
 		}
 	default:
@@ -277,19 +351,17 @@ func (p *Processor) Process(ctx context.Context, d *store.Document, src io.Reade
 	if err != nil {
 		return err
 	}
-	if pages != 1 {
-		return ParseError("图片转换结果不是单页。")
-	}
-	if runtime.GOOS == "darwin" {
-		if _, err = p.Runner.Run(ctx, 30*time.Second, "/usr/bin/sips", "-s", "format", "jpeg", original, "--out", preview); err != nil {
-			return ParseError("图片预览生成失败。")
-		}
+	if pages != count {
+		return ParseError("图片转换结果的页数与上传照片数量不一致。")
 	}
 	d.Path = pdf
-	d.Preview = preview
+	d.Preview = previews[0]
 	d.PageCount = pages
 	return nil
 }
 
 // ErrTooLarge 表示单个上传文件超过限制。
 var ErrTooLarge = fmt.Errorf("文件超过 20 MiB 限制")
+
+// ErrTotalTooLarge 表示一次上传的合计大小超过限制。
+var ErrTotalTooLarge = fmt.Errorf("上传文件合计超过 100 MiB 限制")

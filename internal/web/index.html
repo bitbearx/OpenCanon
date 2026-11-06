@@ -44,7 +44,7 @@
     <!-- 左列：上传 / 文件预览 -->
     <div>
       <div class="stage" id="stage">
-        <input class="sr-only" type="file" id="file" accept="application/pdf,image/jpeg,image/png,image/heic,image/heif,image/webp,.heic,.heif">
+        <input class="sr-only" type="file" id="file" multiple accept="application/pdf,image/jpeg,image/png,image/heic,image/heif,image/webp,.heic,.heif">
 
         <label class="paper empty" id="empty" for="file">
           <span class="crop tl"></span><span class="crop tr"></span>
@@ -58,7 +58,7 @@
           </svg>
 
           <span class="empty-title">把文件放到这里</span>
-          <p class="empty-sub">选择一个 PDF、JPEG、PNG、HEIC／HEIF 或 WebP，最大 20 MiB</p>
+          <p class="empty-sub">选择一个 PDF，或最多 10 张照片（JPEG、PNG、HEIC／HEIF、WebP）；单文件 20 MiB、合计 100 MiB 以内</p>
           <span class="sheet-cta">选择文件</span>
           <p class="sheet-note">上传文件保留 1 小时；重启即失效。设备接收后清理应用副本，请以实际出纸确认结果。</p>
         </label>

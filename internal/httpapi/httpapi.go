@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"mime"
@@ -158,52 +159,65 @@ func (s *Server) scanPrinter(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]any{"discovery": state})
 }
 
-// documents 接收单个文件，成功解析后才公开文档 ID。
+// documents 接收一个 PDF 或最多 MaxFiles 张照片，成功解析后才公开文档 ID。
 func (s *Server) documents(w http.ResponseWriter, r *http.Request) {
 	if !method(w, r, "POST") {
 		return
 	}
-	if r.ContentLength > 21<<20 {
+	limit := int64(document.MaxTotal + 1<<20)
+	if r.ContentLength > limit {
 		fail(w, 413, "too_large", "上传文件超过大小限制。")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 21<<20)
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	mr, err := r.MultipartReader()
 	if err != nil {
-		fail(w, 400, "invalid_multipart", "请上传单个文件。")
+		fail(w, 400, "invalid_multipart", "请上传一个或多个 file 文件。")
 		return
 	}
-	part, err := mr.NextPart()
-	if err != nil {
-		multipartError(w, err)
-		return
-	}
-	if part.FormName() != "file" || part.FileName() == "" {
-		fail(w, 400, "invalid_multipart", "只允许上传一个 file 文件。")
-		return
-	}
-	d, err := s.Store.Create(part.FileName())
-	if err != nil {
-		fail(w, 500, "storage_error", "无法保存上传文件。")
-		return
-	}
+	var d *store.Document
 	keep := false
 	defer func() {
-		if !keep {
+		if !keep && d != nil {
 			_ = s.Store.RemoveFiles(d)
 		}
 	}()
-	err = s.Processor.Process(r.Context(), d, part)
-	if err != nil {
-		uploadError(w, err)
-		return
-	}
-	if _, err = mr.NextPart(); err != io.EOF {
+	names := 0
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
 		if err != nil {
 			multipartError(w, err)
-		} else {
-			fail(w, 400, "invalid_multipart", "只允许上传一个 file 文件。")
+			return
 		}
+		if part.FormName() != "file" || part.FileName() == "" {
+			fail(w, 400, "invalid_multipart", "只允许上传 file 文件。")
+			return
+		}
+		if names == document.MaxFiles {
+			fail(w, 400, "too_many_files", fmt.Sprintf("一次最多上传 %d 个文件。", document.MaxFiles))
+			return
+		}
+		if d == nil {
+			if d, err = s.Store.Create(part.FileName()); err != nil {
+				fail(w, 500, "storage_error", "无法保存上传文件。")
+				return
+			}
+		}
+		if err = s.Processor.Stage(d, names, part); err != nil {
+			uploadError(w, err)
+			return
+		}
+		names++
+	}
+	if names == 0 {
+		fail(w, 400, "invalid_multipart", "请上传至少一个文件。")
+		return
+	}
+	if err = s.Processor.Finish(r.Context(), d, names); err != nil {
+		uploadError(w, err)
 		return
 	}
 	if _, err = io.Copy(io.Discard, r.Body); err != nil {
@@ -216,7 +230,7 @@ func (s *Server) documents(w http.ResponseWriter, r *http.Request) {
 	if d.Kind == "image" {
 		preview = "/api/documents/" + d.ID + "/preview"
 	}
-	respond(w, 201, map[string]any{"id": d.ID, "name": d.Name, "kind": d.Kind, "pageCount": d.PageCount, "expiresAt": d.ExpiresAt, "previewUrl": preview})
+	respond(w, 201, map[string]any{"id": d.ID, "name": d.Name, "kind": d.Kind, "pageCount": d.PageCount, "fileCount": names, "expiresAt": d.ExpiresAt, "previewUrl": preview})
 }
 
 // multipartError 将请求体语法错误映射为客户端错误。
@@ -232,7 +246,7 @@ func multipartError(w http.ResponseWriter, err error) {
 // uploadError 分类上传错误并避免暴露内部路径。
 func uploadError(w http.ResponseWriter, err error) {
 	var limit *http.MaxBytesError
-	if errors.Is(err, document.ErrTooLarge) || errors.As(err, &limit) {
+	if errors.Is(err, document.ErrTooLarge) || errors.Is(err, document.ErrTotalTooLarge) || errors.As(err, &limit) {
 		fail(w, 413, "too_large", "上传文件超过大小限制。")
 		return
 	}

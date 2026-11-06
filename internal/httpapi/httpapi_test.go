@@ -68,7 +68,7 @@ func TestConcurrentSubmission(t *testing.T) {
 	runner := &fakeRunner{}
 	device := &fakePrinter{}
 	p := &printer.Profile{Model: "bjc-E560-series", Media: []printer.Media{{ID: "A4", Label: "A4", WidthMM: 210, HeightMM: 297, Type: "plain"}}, ColorModes: []printer.Mode{{ID: "color", Label: "彩色"}}, DuplexModes: []printer.Mode{{ID: "single", Label: "单面"}}}
-	srv := &Server{Store: st, Printer: device, Processor: document.New(runner, "pdfinfo"), Profile: p}
+	srv := &Server{Store: st, Printer: device, Processor: document.New(runner, "pdfinfo", "pdfunite"), Profile: p}
 	body, _ := json.Marshal(printRequest{DocumentID: d.ID, MediaID: "A4", Copies: 1, ColorMode: "color", Duplex: "single"})
 	var wg sync.WaitGroup
 	for range 12 {
@@ -99,7 +99,7 @@ func TestInvalidUploadCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := &fakeRunner{}
-	srv := &Server{Store: st, Processor: document.New(runner, "pdfinfo")}
+	srv := &Server{Store: st, Processor: document.New(runner, "pdfinfo", "pdfunite")}
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	part, err := mw.CreateFormFile("file", "bad.txt")
@@ -130,9 +130,9 @@ func TestUploadDeclaredSizeLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{Store: st, Processor: document.New(&fakeRunner{}, "pdfinfo")}
+	s := &Server{Store: st, Processor: document.New(&fakeRunner{}, "pdfinfo", "pdfunite")}
 	req := httptest.NewRequest("POST", "/api/documents", strings.NewReader("x"))
-	req.ContentLength = 21<<20 + 1
+	req.ContentLength = document.MaxTotal + (1 << 20) + 1
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, req)
 	if w.Code != 413 {
@@ -147,7 +147,7 @@ func TestTruncatedMultipart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{Store: st, Processor: document.New(&fakeRunner{}, "pdfinfo")}
+	s := &Server{Store: st, Processor: document.New(&fakeRunner{}, "pdfinfo", "pdfunite")}
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	part, err := mw.CreateFormFile("file", "a.pdf")
@@ -155,6 +155,72 @@ func TestTruncatedMultipart(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = part.Write([]byte("%PDF-truncated"))
+	req := httptest.NewRequest("POST", "/api/documents", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != 400 {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "documents"))
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("leftovers: %v %v", entries, err)
+	}
+}
+
+// TestMultiplePDFRejected 验证多文件上传只接受照片，失败时清理目录。
+func TestMultiplePDFRejected(t *testing.T) {
+	root := t.TempDir()
+	st, err := store.New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{Store: st, Processor: document.New(&fakeRunner{}, "pdfinfo", "pdfunite")}
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	for _, name := range []string{"a.pdf", "b.pdf"} {
+		part, err := mw.CreateFormFile("file", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = part.Write([]byte("%PDF-1.4"))
+	}
+	if err = mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", "/api/documents", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, req)
+	if w.Code != 422 {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "documents"))
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("leftovers: %v %v", entries, err)
+	}
+}
+
+// TestUploadTooManyFiles 验证超过数量上限的请求被拒绝并清理目录。
+func TestUploadTooManyFiles(t *testing.T) {
+	root := t.TempDir()
+	st, err := store.New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{Store: st, Processor: document.New(&fakeRunner{}, "pdfinfo", "pdfunite")}
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	for i := 0; i <= document.MaxFiles; i++ {
+		part, err := mw.CreateFormFile("file", fmt.Sprintf("%02d.png", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = part.Write([]byte("x"))
+	}
+	if err = mw.Close(); err != nil {
+		t.Fatal(err)
+	}
 	req := httptest.NewRequest("POST", "/api/documents", &body)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	w := httptest.NewRecorder()
@@ -185,7 +251,7 @@ func TestUncertainSubmissionLocksDocument(t *testing.T) {
 	st.Add(d)
 	device := &fakePrinter{err: printer.ErrUncertain}
 	p := &printer.Profile{Model: "bjc-E560-series", Media: []printer.Media{{ID: "A4", Label: "A4", WidthMM: 210, HeightMM: 297, Type: "plain"}}, ColorModes: []printer.Mode{{ID: "mono", Label: "灰度"}}, DuplexModes: []printer.Mode{{ID: "single", Label: "单面"}}}
-	handler := (&Server{Store: st, Printer: device, Processor: document.New(&fakeRunner{}, "pdfinfo"), Profile: p}).Handler()
+	handler := (&Server{Store: st, Printer: device, Processor: document.New(&fakeRunner{}, "pdfinfo", "pdfunite"), Profile: p}).Handler()
 	for _, copies := range []int{1, 2} {
 		body, _ := json.Marshal(printRequest{DocumentID: d.ID, MediaID: "A4", Copies: copies, ColorMode: "mono", Duplex: "single"})
 		req := httptest.NewRequest("POST", "/api/print-jobs", bytes.NewReader(body))

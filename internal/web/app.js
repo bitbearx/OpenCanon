@@ -189,7 +189,7 @@ function update() {
   $('#minus').disabled = copies <= 1 || sending || locked;
   $('#plus').disabled = copies >= 99 || sending || locked;
   for (const id of ['#size', '#color', '#duplex', '#rangeMode', '#rangeText']) $(id).disabled = sending || locked || uploading;
-  $('#rangeRow').hidden = !has || documentData.kind !== 'pdf' || documentData.pageCount <= 1;
+  $('#rangeRow').hidden = !has || documentData.pageCount <= 1;
   $('#pageRow').hidden = $('#rangeRow').hidden || $('#rangeMode').value !== 'custom';
   const range = currentRange();
   $('#rangeErr').hidden = !has || !!range;
@@ -206,35 +206,64 @@ function update() {
   $('#printBtn').disabled = !has || !range || !legal || !profile?.available || checking || uploading || sending || locked;
 }
 
-// load 上传单个文档；失败保留旧文档与设置。
+// load 上传一个 PDF 或多张照片；多张按选择顺序合并为多页文档。
 async function load(files) {
   if (uploading || sending) return;
   if (!files?.length) return;
-  if (files.length !== 1) { setError('一次请选择一个文件。'); return; }
-  const file = files[0];
-  if (file.size > 20 * 1024 * 1024) { setError('文件超过 20 MiB，请缩小后重新上传。'); return; }
-  uploading = true; setError('正在上传并解析文件…'); update();
+  const list = [...files];
+  if (list.length > 10) {
+    setError('一次最多上传 10 张照片。');
+    $('#file').value = '';
+    return;
+  }
+  if (list.length > 1 && list.some((file) => file.type === 'application/pdf' || /\.pdf$/i.test(file.name))) {
+    setError('PDF 一次只能打印一个；多选仅支持照片。');
+    $('#file').value = '';
+    return;
+  }
+  const oversized = list.find((file) => file.size > 20 * 1024 * 1024);
+  if (oversized) {
+    setError(`“${oversized.name}”超过 20 MiB，请压缩后重新上传。`);
+    $('#file').value = '';
+    return;
+  }
+  if (list.reduce((total, file) => total + file.size, 0) > 100 * 1024 * 1024) {
+    setError('照片合计超过 100 MiB，请减少数量或压缩后重新上传。');
+    $('#file').value = '';
+    return;
+  }
+  uploading = true; setError(list.length > 1 ? `正在上传并合并 ${list.length} 张照片…` : '正在上传并解析文件…'); update();
   try {
-    const body = new FormData(); body.append('file', file);
+    const body = new FormData();
+    for (const file of list) body.append('file', file);
     const data = await api('/api/documents', { method: 'POST', body });
     if (objectURL) URL.revokeObjectURL(objectURL);
-    objectURL = data.kind === 'image' ? URL.createObjectURL(file) : null;
+    objectURL = data.kind === 'image' ? URL.createObjectURL(list[0]) : null;
     documentData = data; locked = false;
     $('#rangeMode').value = 'all'; $('#rangeText').value = '';
-    renderFile(file);
+    renderFile(list);
     setError('');
   } catch (error) { setError(error.message); }
   finally { uploading = false; $('#file').value = ''; update(); }
 }
 
+// displayName 汇总多文件上传的展示名。
+function displayName() {
+  const count = documentData?.fileCount || 1;
+  return count > 1 ? `${documentData.name} 等 ${count} 个文件` : documentData?.name || '';
+}
+
 // renderFile 只展示真实页数；浏览器无法解码图片时改用服务器预览。
-function renderFile(file) {
-  $('#fname').textContent = documentData.name;
-  $('#fsub').textContent = `${documentData.kind === 'pdf' ? 'PDF' : '图片'} · ${documentData.pageCount} 页 · ${(file.size / 1048576).toFixed(1)} MiB`;
+function renderFile(files) {
+  const count = documentData.fileCount || files.length;
+  const total = files.reduce((sum, file) => sum + file.size, 0);
+  $('#fname').textContent = displayName();
+  const kind = documentData.kind === 'pdf' ? 'PDF' : count > 1 ? `${count} 张照片` : '图片';
+  $('#fsub').textContent = `${kind} · ${documentData.pageCount} 页 · ${(total / 1048576).toFixed(1)} MiB`;
   $('#preview').replaceChildren();
   if (documentData.kind === 'image') {
     const image = new Image();
-    image.alt = '待打印图片预览';
+    image.alt = count > 1 ? '待打印照片的第 1 页预览' : '待打印图片预览';
     image.onerror = () => {
       image.onerror = () => { setError('图片预览暂不可用，可重新上传或检查服务。'); };
       if (documentData.previewUrl) image.src = documentData.previewUrl;
@@ -252,7 +281,7 @@ function renderFile(file) {
 function buildRecap() {
   const range = currentRange();
   confirmedJob = { documentId: documentData.id, mediaId: $('#size').value, pageRanges: range.normalized, copies, colorMode: $('#color').value, duplex: $('#duplex').value };
-  const rows = [['文件', documentData.name], ['范围', range.normalized || `全部 ${documentData.pageCount} 页`], ['尺寸', selectedLabel('#size')], ['份数', `${copies} 份`], ['色彩', selectedLabel('#color')], ['双面', selectedLabel('#duplex')], ['用纸', `约 ${estimateSheets(range.count, copies, $('#duplex').value)} 张`]];
+  const rows = [['文件', displayName()], ['范围', range.normalized || `全部 ${documentData.pageCount} 页`], ['尺寸', selectedLabel('#size')], ['份数', `${copies} 份`], ['色彩', selectedLabel('#color')], ['双面', selectedLabel('#duplex')], ['用纸', `约 ${estimateSheets(range.count, copies, $('#duplex').value)} 张`]];
   $('#recap').replaceChildren();
   for (const [key, value] of rows) {
     const dt = document.createElement('dt'), dd = document.createElement('dd');
