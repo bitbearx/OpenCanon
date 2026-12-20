@@ -9,6 +9,9 @@
  * https://github.com/echiu64/gutenprint
  * 本文件独立实现客户端适配，不包含 Gutenprint 驱动实现的复制代码。
  */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 #define _FILE_OFFSET_BITS 64
 #include <gutenprint/gutenprint.h>
@@ -88,7 +91,9 @@ static void limit_resource(int resource, rlim_t maximum)
 /* resource_limits 同时约束内存、文件、CPU 与文件描述符。 */
 static void resource_limits(int rasterize)
 {
+#ifndef __APPLE__
     limit_resource(RLIMIT_AS, (rlim_t)1024 * 1024 * 1024);
+#endif
     limit_resource(RLIMIT_FSIZE, (rlim_t)(rasterize ? MAX_RASTER : MAX_JOB));
     limit_resource(RLIMIT_CPU, rasterize ? 90 : 1200);
     limit_resource(RLIMIT_NOFILE, 256);

@@ -6,15 +6,23 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"sync"
 	"time"
 )
 
-// discoveryTarget 记录可用 IPv4 网卡地址及其定向广播地址。
+var (
+	discoverWindow       = 1800 * time.Millisecond
+	discoverRetryOffsets = []time.Duration{0, 350 * time.Millisecond, 900 * time.Millisecond}
+	discoverSettleWindow = 300 * time.Millisecond
+)
+
+// discoveryTarget 记录可用 IPv4 网卡地址及其定向/受限广播地址。
 type discoveryTarget struct {
 	local, broadcast *net.UDPAddr
+	extra            []*net.UDPAddr
 }
 
-// Discover 向每个活动 IPv4 网卡发送发现请求，在短窗口内按 MAC 去重收集设备。
+// Discover 向每个活动 IPv4 网卡多轮发送发现请求，在短收敛窗口内按 MAC 去重收集设备。
 func Discover(ctx context.Context) ([]Device, error) {
 	interfaces, err := net.Interfaces()
 	if err != nil {
@@ -35,14 +43,21 @@ func Discover(ctx context.Context) ([]Device, error) {
 				continue
 			}
 			ip := network.IP.To4()
+			if ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+				continue
+			}
 			broadcast := make(net.IP, net.IPv4len)
 			for i := range broadcast {
 				broadcast[i] = ip[i] | ^network.Mask[i]
 			}
-			targets = append(targets, discoveryTarget{
+			target := discoveryTarget{
 				local:     &net.UDPAddr{IP: ip, Port: 8611},
 				broadcast: &net.UDPAddr{IP: broadcast, Port: 8611},
-			})
+			}
+			if !broadcast.Equal(net.IPv4bcast) {
+				target.extra = []*net.UDPAddr{{IP: net.IPv4bcast, Port: 8611}}
+			}
+			targets = append(targets, target)
 		}
 	}
 	return discoverTargets(ctx, targets)
@@ -54,15 +69,38 @@ type discoveryResult struct {
 	err     error
 }
 
-// discoverTargets 同时收集各接口，避免接口数量延长广播等待窗口。
+// discoverTargets 同时收集各接口；首个设备响应后统一启动短收敛窗口以尽快返回。
 func discoverTargets(ctx context.Context, targets []discoveryTarget) ([]Device, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	settleCtx, cancelSettle := context.WithCancel(ctx)
+	defer cancelSettle()
+
+	var settleOnce sync.Once
+	var settleMu sync.Mutex
+	var settleTimer *time.Timer
+	onFound := func() {
+		settleOnce.Do(func() {
+			settleMu.Lock()
+			if settleCtx.Err() == nil {
+				settleTimer = time.AfterFunc(discoverSettleWindow, cancelSettle)
+			}
+			settleMu.Unlock()
+		})
+	}
+	defer func() {
+		settleMu.Lock()
+		if settleTimer != nil {
+			settleTimer.Stop()
+		}
+		settleMu.Unlock()
+	}()
+
 	results := make(chan discoveryResult, len(targets))
 	for _, target := range targets {
 		go func(target discoveryTarget) {
-			devices, err := discoverOn(ctx, target)
+			devices, err := discoverOn(ctx, settleCtx, target, onFound)
 			results <- discoveryResult{devices: devices, err: err}
 		}(target)
 	}
@@ -86,6 +124,9 @@ func discoverTargets(ctx context.Context, targets []discoveryTarget) ([]Device, 
 			}
 		}
 	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if succeeded == 0 && len(failures) != 0 {
 		return nil, errors.Join(failures...)
 	}
@@ -97,46 +138,132 @@ func discoverTargets(ctx context.Context, targets []discoveryTarget) ([]Device, 
 	return result, nil
 }
 
-// discoverOn 使用单个接口发送一次无会话发现报文；无响应表示本窗口未发现设备。
-func discoverOn(ctx context.Context, target discoveryTarget) ([]Device, error) {
-	conn, err := net.ListenUDP("udp4", target.local)
+// listenDiscoveryUDP 优先绑定指定端口；端口被占用时回退到临时端口。
+func listenDiscoveryUDP(local *net.UDPAddr) (*net.UDPConn, error) {
+	conn, err := net.ListenUDP("udp4", local)
+	if err == nil || local == nil || local.Port == 0 {
+		return conn, err
+	}
+	return net.ListenUDP("udp4", &net.UDPAddr{IP: local.IP, Port: 0})
+}
+
+// sendDiscoveryRound 向目标主广播地址与补充广播地址发送一轮发现报文。
+func sendDiscoveryRound(conn *net.UDPConn, request []byte, target discoveryTarget) error {
+	var firstErr error
+	sent := 0
+	destinations := make([]*net.UDPAddr, 0, 1+len(target.extra))
+	if target.broadcast != nil {
+		destinations = append(destinations, target.broadcast)
+	}
+	destinations = append(destinations, target.extra...)
+	for _, dst := range destinations {
+		n, err := conn.WriteToUDP(request, dst)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if n != len(request) {
+			if firstErr == nil {
+				firstErr = errors.New("BJNP 发现请求写入不完整")
+			}
+			continue
+		}
+		sent++
+	}
+	if sent == 0 && firstErr != nil {
+		return firstErr
+	}
+	return nil
+}
+
+// discoverOn 在单个接口上按退避节奏发送多轮发现报文，并在收到首个设备后缩短等待窗口。
+func discoverOn(parentCtx, settleCtx context.Context, target discoveryTarget, onFound func()) ([]Device, error) {
+	conn, err := listenDiscoveryUDP(target.local)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	stop := context.AfterFunc(settleCtx, func() { conn.Close() })
 	defer stop()
-	deadline := time.Now().Add(500 * time.Millisecond)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+
+	start := time.Now()
+	deadline := start.Add(discoverWindow)
+	if d, ok := parentCtx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
-	}
-	if err := conn.SetDeadline(deadline); err != nil {
-		return nil, err
 	}
 	var request [headerSize]byte
 	encodeHeader(request[:], cmdDiscover, 0, 0, 0)
-	n, err := conn.WriteToUDP(request[:], target.broadcast)
-	if err != nil {
+
+	retryTimes := make([]time.Time, 0, len(discoverRetryOffsets))
+	for _, offset := range discoverRetryOffsets {
+		retryTimes = append(retryTimes, start.Add(offset))
+	}
+	if len(retryTimes) == 0 {
+		retryTimes = []time.Time{start}
+	}
+	if err := sendDiscoveryRound(conn, request[:], target); err != nil {
 		return nil, err
 	}
-	if n != len(request) {
-		return nil, errors.New("BJNP 发现请求写入不完整")
-	}
+	nextRetry := 1
+
 	var response [headerSize + maxResponse + 1]byte
 	var devices []Device
 	for {
+		if err := parentCtx.Err(); err != nil {
+			return devices, err
+		}
+		if settleCtx.Err() != nil {
+			return devices, nil
+		}
+		now := time.Now()
+		if !now.Before(deadline) {
+			return devices, nil
+		}
+		readDeadline := deadline
+		if len(devices) == 0 && nextRetry < len(retryTimes) {
+			if !now.Before(retryTimes[nextRetry]) {
+				_ = sendDiscoveryRound(conn, request[:], target)
+				nextRetry++
+				continue
+			}
+			if retryTimes[nextRetry].Before(readDeadline) {
+				readDeadline = retryTimes[nextRetry]
+			}
+		}
+		if err := conn.SetReadDeadline(readDeadline); err != nil {
+			if parentCtx.Err() != nil {
+				return devices, parentCtx.Err()
+			}
+			if settleCtx.Err() != nil {
+				return devices, nil
+			}
+			return devices, err
+		}
 		n, source, err := conn.ReadFromUDP(response[:])
 		if err != nil {
-			if ctx.Err() != nil {
-				return devices, ctx.Err()
+			if parentCtx.Err() != nil {
+				return devices, parentCtx.Err()
+			}
+			if settleCtx.Err() != nil {
+				return devices, nil
 			}
 			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
-				return devices, nil
+				continue
 			}
 			return devices, err
 		}
 		device, err := parseDiscovery(response[:n], source)
 		if err == nil {
+			if len(devices) == 0 {
+				if settle := time.Now().Add(discoverSettleWindow); settle.Before(deadline) {
+					deadline = settle
+				}
+				if onFound != nil {
+					onFound()
+				}
+			}
 			devices = append(devices, device)
 		}
 	}

@@ -49,6 +49,39 @@ func findPDFInfo(preferred string) string {
 	return findProgram("pdfinfo", preferred)
 }
 
+// findRenderer 优先使用显式路径，否则按 PATH、仓库内置目录和 Homebrew 路径查找编码器。
+func findRenderer(preferred string) string {
+	if preferred != "" && (strings.ContainsRune(preferred, filepath.Separator) || preferred != "opencanon-render") {
+		return preferred
+	}
+	if p := findProgram("opencanon-render", ""); p != "" {
+		return p
+	}
+	candidates := []string{filepath.Join("native", "render", "opencanon-render")}
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "..", "native", "render", "opencanon-render"))
+	}
+	for _, p := range candidates {
+		if abs, err := filepath.Abs(p); err == nil {
+			if f, err := os.Stat(abs); err == nil && !f.IsDir() && f.Mode()&0111 != 0 {
+				return abs
+			}
+		}
+	}
+	return "opencanon-render"
+}
+
+// findPDFToPPM 按参数、PATH 和 Homebrew 路径查找 pdftoppm。
+func findPDFToPPM(preferred string) string {
+	if preferred != "" && (strings.ContainsRune(preferred, filepath.Separator) || preferred != "pdftoppm") {
+		return preferred
+	}
+	if p := findProgram("pdftoppm", ""); p != "" {
+		return p
+	}
+	return "pdftoppm"
+}
+
 // logURLs 输出可能可供局域网访问的服务地址。
 func logURLs(addr string) {
 	host, port, err := net.SplitHostPort(addr)
@@ -113,7 +146,7 @@ func main() {
 		reason = "打印配置不可用，请检查 config/printer.json。"
 		log.Print(reason)
 	}
-	device := printer.NewService(context.Background(), discoveryService.Endpoint, render.Renderer{Helper: *helper, PDFToPPM: *pdftoppm})
+	device := printer.NewService(context.Background(), discoveryService.Endpoint, render.Renderer{Helper: findRenderer(*helper), PDFToPPM: findPDFToPPM(*pdftoppm)})
 	processor := document.New(runner, findPDFInfo(*pdfinfo), findProgram("pdfunite", *pdfunite))
 	if processor.PDFInfo == "" {
 		log.Print("pdfinfo 不可用，请安装后重启服务")

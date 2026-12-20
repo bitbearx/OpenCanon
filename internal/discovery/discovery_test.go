@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/bitbearx/opencanon/internal/bjnp"
 )
 
 // detectedState 创建完整的设备身份记录，用于验证持久化而非协议模拟。
@@ -108,4 +110,94 @@ func TestInvalidRecordAndConfiguredAddress(t *testing.T) {
 			t.Fatalf("record: %v", err)
 		}
 	}
+}
+
+// TestDetectMultiChannelAndCachedFallback 验证缓存兜底、DHCP 换 IP、mDNS 辅助、去重与多台 E560 拒绝。
+func TestDetectMultiChannelAndCachedFallback(t *testing.T) {
+	e560 := bjnp.Info{Model: "Canon E560 series"}
+	other := bjnp.Info{Model: "Canon G3010 series"}
+
+	t.Run("cached fallback when broadcast and mdns miss", func(t *testing.T) {
+		deps := discoveryDeps{
+			discoverBJNP: func(context.Context) ([]bjnp.Device, error) { return nil, nil },
+			discoverMDNS: func(context.Context) ([]string, error) { return nil, nil },
+			probe: func(_ context.Context, addr string) (bjnp.Info, error) {
+				if addr == "192.168.50.24:8611" {
+					return e560, nil
+				}
+				return bjnp.Info{}, errors.New("unreachable")
+			},
+		}
+		st, err := detectWithDeps(context.Background(), "", "192.168.50.24:8611", deps)
+		if err != nil || st.Address != "192.168.50.24" {
+			t.Fatalf("state=%+v err=%v", st, err)
+		}
+	})
+
+	t.Run("dhcp changed ip recovered via broadcast", func(t *testing.T) {
+		deps := discoveryDeps{
+			discoverBJNP: func(context.Context) ([]bjnp.Device, error) {
+				return []bjnp.Device{{Address: "192.168.50.31:8611", MAC: "50:03:cf:ae:93:46"}}, nil
+			},
+			discoverMDNS: func(context.Context) ([]string, error) { return nil, nil },
+			probe: func(_ context.Context, addr string) (bjnp.Info, error) {
+				if addr == "192.168.50.31:8611" {
+					return e560, nil
+				}
+				return bjnp.Info{}, errors.New("stale ip")
+			},
+		}
+		st, err := detectWithDeps(context.Background(), "", "192.168.50.24:8611", deps)
+		if err != nil || st.Address != "192.168.50.31" {
+			t.Fatalf("state=%+v err=%v", st, err)
+		}
+	})
+
+	t.Run("mdns fallback when broadcast blocked", func(t *testing.T) {
+		deps := discoveryDeps{
+			discoverBJNP: func(context.Context) ([]bjnp.Device, error) { return nil, errors.New("blocked") },
+			discoverMDNS: func(context.Context) ([]string, error) { return []string{"192.168.50.24:8611", "192.168.50.88:8611"}, nil },
+			probe: func(_ context.Context, addr string) (bjnp.Info, error) {
+				if addr == "192.168.50.24:8611" {
+					return e560, nil
+				}
+				return other, nil
+			},
+		}
+		st, err := detectWithDeps(context.Background(), "", "", deps)
+		if err != nil || st.Address != "192.168.50.24" {
+			t.Fatalf("state=%+v err=%v", st, err)
+		}
+	})
+
+	t.Run("deduplicates same printer across all three channels", func(t *testing.T) {
+		deps := discoveryDeps{
+			discoverBJNP: func(context.Context) ([]bjnp.Device, error) {
+				return []bjnp.Device{{Address: "192.168.50.24:8611", MAC: "50:03:cf:ae:93:46"}}, nil
+			},
+			discoverMDNS: func(context.Context) ([]string, error) { return []string{"192.168.50.24:8611"}, nil },
+			probe: func(_ context.Context, addr string) (bjnp.Info, error) {
+				return e560, nil
+			},
+		}
+		st, err := detectWithDeps(context.Background(), "", "192.168.50.24:8611", deps)
+		if err != nil || st.Address != "192.168.50.24" {
+			t.Fatalf("state=%+v err=%v", st, err)
+		}
+	})
+
+	t.Run("rejects multiple E560 devices", func(t *testing.T) {
+		deps := discoveryDeps{
+			discoverBJNP: func(context.Context) ([]bjnp.Device, error) {
+				return []bjnp.Device{{Address: "192.168.50.25:8611", MAC: "50:03:cf:ae:93:47"}}, nil
+			},
+			discoverMDNS: func(context.Context) ([]string, error) { return nil, nil },
+			probe: func(_ context.Context, addr string) (bjnp.Info, error) {
+				return e560, nil
+			},
+		}
+		if _, err := detectWithDeps(context.Background(), "", "192.168.50.24:8611", deps); err == nil {
+			t.Fatal("expected error for multiple E560 devices")
+		}
+	})
 }

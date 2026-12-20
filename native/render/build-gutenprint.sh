@@ -20,7 +20,13 @@ if [ ! -f "$archive" ]; then
     curl --fail --location --proto '=https' --tlsv1.2 --output "$archive.part" "$url"
     mv "$archive.part" "$archive"
 fi
-printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check --strict
+if sha256sum --version 2>/dev/null | grep -q GNU; then
+    printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check --strict
+elif command -v shasum >/dev/null 2>&1; then
+    printf '%s  %s\n' "$sha256" "$archive" | shasum -a 256 -c
+else
+    printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c -
+fi
 source_dir="$build_dir/gutenprint-5.3.4-2022-06-24T01-00-8808d602"
 # 每次需要重建时从已校验归档恢复，避免在旧补丁或旧配置上继续构建。
 if [ -d "$source_dir" ]; then rm -rf "$source_dir"; fi
